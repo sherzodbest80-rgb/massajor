@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextRequest, NextResponse, after } from "next/server";
 import crypto from "crypto";
 
 interface LeadPayload {
@@ -156,6 +156,17 @@ export async function POST(req: NextRequest) {
       console.error("[AMOCRM XATO]", amoErr.message);
       amoResult = { error: amoErr.message };
     }
+
+    // 1b: DAMBER OS'ga nusxa (o'tish davri) — javobdan keyin, xato bo'lsa ham hech narsaga ta'sir qilmaydi
+    mirrorToDamberOs({
+      name, phone, amocrm_lead_id: amoResult?.leadId, amocrm_contact_id: amoResult?.contactId,
+      source: "massajor", site: "massajor", form: source, page_url: pageUrl, landing: attribution.landing,
+      ip: clientIp, user_agent: userAgent, event_id, fbp, fbc,
+      utm_source: attribution.utm_source, utm_medium: attribution.utm_medium, utm_campaign: attribution.utm_campaign,
+      utm_content: attribution.utm_content, utm_term: attribution.utm_term, fb_ad_id: attribution.ad_id,
+      country: davlat, region: viloyat, product, platforma, contact_value, bog_lanish_vaqti,
+      note: [isTest ? "SINOV so'rovi" : "", address ? `Manzil: ${address}` : "", source === "forma" || source === "zayavka" ? "" : comment || ""].filter(Boolean).join("\n"),
+    });
 
     // 2-QADAM: Meta'ga yuborish
     let metaResult: any = null;
@@ -563,4 +574,29 @@ async function createAmoCRMLead(data: {
   }
 
   return { leadId, contactId };
+}
+
+// DAMBER OS (o'z CRM tizimimiz) — o'tish davrida lid amoCRM'ga HAM, DAMBER OS'ga HAM tushadi (Sherzod, 30.11.2026).
+// Kalit: DAMBER_OS_LEAD_KEY (Vercel env). 3 soniya kutadi, xato bo'lsa faqat log — amoCRM/Meta/Telegram va javobga ta'sir qilmaydi.
+function mirrorToDamberOs(payload: Record<string, unknown>) {
+  const key = process.env.DAMBER_OS_LEAD_KEY;
+  if (!key) return;
+  const send = async () => {
+    try {
+      const res = await fetch(process.env.DAMBER_OS_LEAD_URL || "https://damber-os.vercel.app/api/lead-in", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-lead-key": key },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!res.ok) console.error("[DAMBER OS] javob", res.status);
+    } catch (e: any) {
+      console.error("[DAMBER OS XATO]", e?.message);
+    }
+  };
+  try {
+    after(send);
+  } catch {
+    void send();
+  }
 }
