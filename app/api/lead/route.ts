@@ -137,9 +137,27 @@ export async function POST(req: NextRequest) {
       finalComment = parts.join("\n");
     }
 
+    // DAMBER OS (o'z CRM) uchun lid ma'lumoti. capi_site=1 — Meta Lead'ni sayt o'zi yuboradi, DAMBER OS takror yubormaydi.
+    const osPayload = {
+      name, phone,
+      source: "massajor", site: "massajor", form: source, page_url: pageUrl, landing: attribution.landing,
+      ip: clientIp, user_agent: userAgent, event_id, fbp, fbc,
+      utm_source: attribution.utm_source, utm_medium: attribution.utm_medium, utm_campaign: attribution.utm_campaign,
+      utm_content: attribution.utm_content, utm_term: attribution.utm_term, fb_ad_id: attribution.ad_id,
+      country: davlat, region: viloyat, product, platforma, contact_value, bog_lanish_vaqti,
+      note: [isTest ? "SINOV so'rovi" : "", address ? `Manzil: ${address}` : "", source === "forma" || source === "zayavka" ? "" : comment || ""].filter(Boolean).join("\n"),
+      capi_site: !isTest && process.env.META_PIXEL_ID && process.env.META_ACCESS_TOKEN ? "1" : undefined,
+    };
+
+    // LEAD_TARGET=os (amoCRM'dan to'liq o'tish kuni): lid AVVAL DAMBER OS'ga yoziladi, amoCRM chaqirilmaydi.
+    // DAMBER OS javob bermasa — lid yo'qolmasin deb eski yo'l (amoCRM) ishlaydi. Env qo'yilmagan bo'lsa — hozirgidek (amoCRM asosiy + DAMBER OS nusxa).
+    const osPrimary = process.env.LEAD_TARGET === "os" && !!process.env.DAMBER_OS_LEAD_KEY;
+    const osResult: any = osPrimary ? await sendToDamberOs(osPayload, 6000) : null;
+    const osOk = !!osResult?.ok && !!osResult?.lead_id;
+
     // 1-QADAM: AmoCRM'ga yuborish
     let amoResult: any = null;
-    try {
+    if (!osOk) try {
       amoResult = await createAmoCRMLead({
         name,
         phone,
@@ -158,15 +176,7 @@ export async function POST(req: NextRequest) {
     }
 
     // 1b: DAMBER OS'ga nusxa (o'tish davri) — javobdan keyin, xato bo'lsa ham hech narsaga ta'sir qilmaydi
-    mirrorToDamberOs({
-      name, phone, amocrm_lead_id: amoResult?.leadId, amocrm_contact_id: amoResult?.contactId,
-      source: "massajor", site: "massajor", form: source, page_url: pageUrl, landing: attribution.landing,
-      ip: clientIp, user_agent: userAgent, event_id, fbp, fbc,
-      utm_source: attribution.utm_source, utm_medium: attribution.utm_medium, utm_campaign: attribution.utm_campaign,
-      utm_content: attribution.utm_content, utm_term: attribution.utm_term, fb_ad_id: attribution.ad_id,
-      country: davlat, region: viloyat, product, platforma, contact_value, bog_lanish_vaqti,
-      note: [isTest ? "SINOV so'rovi" : "", address ? `Manzil: ${address}` : "", source === "forma" || source === "zayavka" ? "" : comment || ""].filter(Boolean).join("\n"),
-    });
+    if (!osOk) mirrorToDamberOs({ ...osPayload, amocrm_lead_id: amoResult?.leadId, amocrm_contact_id: amoResult?.contactId });
 
     // 2-QADAM: Meta'ga yuborish
     let metaResult: any = null;
@@ -181,8 +191,9 @@ export async function POST(req: NextRequest) {
         clientIp,
         userAgent: userAgent || "",
         pageUrl: pageUrl || process.env.NEXT_PUBLIC_SITE_URL || "",
-        contactId: amoResult?.contactId ? String(amoResult.contactId) : "",
-        leadId: amoResult?.leadId ? String(amoResult.leadId) : "",
+        // DAMBER OS asosiy bo'lsa external_id = os_c<mijoz> (DAMBER OS Purchase hodisasi ham shuni yuboradi)
+        contactId: osOk ? String(osResult.external_id || `os_c${osResult.customer_id}`) : amoResult?.contactId ? String(amoResult.contactId) : "",
+        leadId: osOk ? `os${osResult.lead_id}` : amoResult?.leadId ? String(amoResult.leadId) : "",
         eventId: event_id, // YANGI: brauzerdan kelgan event_id
       });
     } catch (metaErr: any) {
@@ -202,6 +213,7 @@ export async function POST(req: NextRequest) {
         product,
         source: source || "noma'lum",
         amoLeadId: amoResult?.leadId,
+        osLeadId: osOk ? osResult.lead_id : undefined,
         attribution,
         chatId: isTest ? process.env.TELEGRAM_TEST_CHAT_ID : undefined,
       });
@@ -210,14 +222,14 @@ export async function POST(req: NextRequest) {
       // Telegram xato bo'lsa ham, lid muvaffaqiyatli hisoblanadi
     }
 
-    if (amoResult?.error && metaResult?.error) {
+    if (!osOk && amoResult?.error && metaResult?.error) {
       return NextResponse.json(
         { error: "Xizmat vaqtincha ishlamayapti, iltimos qayta urining" },
         { status: 500 }
       );
     }
 
-    return NextResponse.json({ success: true, meta: metaResult, amo: amoResult });
+    return NextResponse.json({ success: true, meta: metaResult, amo: amoResult, ...(osPrimary ? { os: osResult } : {}) });
   } catch (err: any) {
     console.error("[LEAD API ERROR]", err);
     return NextResponse.json({ error: err.message || "Server xatoligi" }, { status: 500 });
@@ -235,6 +247,7 @@ async function sendToTelegram(data: {
   product?: string;
   source: string;
   amoLeadId?: number;
+  osLeadId?: number;
   attribution?: Record<string, string>;
   chatId?: string;
 }) {
@@ -288,6 +301,9 @@ async function sendToTelegram(data: {
 
   if (data.amoLeadId) {
     lines.push(`🆔 <b>AmoCRM ID:</b> ${data.amoLeadId}`);
+  }
+  if (data.osLeadId) {
+    lines.push(`🆔 <b>DAMBER OS:</b> #${data.osLeadId}`);
   }
 
   const message = lines.join("\n");
@@ -579,24 +595,30 @@ async function createAmoCRMLead(data: {
 // DAMBER OS (o'z CRM tizimimiz) — o'tish davrida lid amoCRM'ga HAM, DAMBER OS'ga HAM tushadi (Sherzod, 30.11.2026).
 // Kalit: DAMBER_OS_LEAD_KEY (Vercel env). 3 soniya kutadi, xato bo'lsa faqat log — amoCRM/Meta/Telegram va javobga ta'sir qilmaydi.
 function mirrorToDamberOs(payload: Record<string, unknown>) {
-  const key = process.env.DAMBER_OS_LEAD_KEY;
-  if (!key) return;
-  const send = async () => {
-    try {
-      const res = await fetch(process.env.DAMBER_OS_LEAD_URL || "https://damber-os.vercel.app/api/lead-in", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-lead-key": key },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(3000),
-      });
-      if (!res.ok) console.error("[DAMBER OS] javob", res.status);
-    } catch (e: any) {
-      console.error("[DAMBER OS XATO]", e?.message);
-    }
-  };
+  if (!process.env.DAMBER_OS_LEAD_KEY) return;
+  const send = async () => { await sendToDamberOs(payload, 3000); };
   try {
     after(send);
   } catch {
     void send();
+  }
+}
+
+// DAMBER OS /api/lead-in ga yuborish. Javob: { ok, lead_id, customer_id, menejer, ... } yoki null (xato/timeout — faqat log).
+async function sendToDamberOs(payload: Record<string, unknown>, timeoutMs: number): Promise<any> {
+  const key = process.env.DAMBER_OS_LEAD_KEY;
+  if (!key) return null;
+  try {
+    const res = await fetch(process.env.DAMBER_OS_LEAD_URL || "https://damber-os.vercel.app/api/lead-in", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-lead-key": key },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) console.error("[DAMBER OS] javob", res.status);
+    return await res.json().catch(() => null);
+  } catch (e: any) {
+    console.error("[DAMBER OS XATO]", e?.message);
+    return null;
   }
 }
